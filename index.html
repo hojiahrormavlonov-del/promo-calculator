@@ -1,1 +1,306 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Baseline / Uplift Calculator</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 24px; }
+    .card { max-width: 920px; padding: 18px; border: 1px solid #ddd; border-radius: 12px; }
+    .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+    button { padding: 10px 14px; border: 1px solid #111; border-radius: 10px; background: #111; color: #fff; cursor: pointer; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    input[type="file"] { padding: 8px; border: 1px solid #ccc; border-radius: 10px; }
+    .log { margin-top: 14px; padding: 12px; background: #f7f7f7; border-radius: 10px; white-space: pre-wrap; }
+    .muted { color: #666; font-size: 14px; }
+    .ok { color: #0a7; font-weight: 600; }
+    .err { color: #c20; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Расчёт Baseline pcs и Uplift pcs</h2>
+    <p class="muted">
+      Загружает .xlsx, считает суммы по правилам:
+      Baseline = N дней до старта (N = длительность промо),
+      Uplift = сумма в период промо.
+      Даты в «Отчёт» — <b>DD.MM.YYYY</b>, даты в заголовках «Sales quality» — <b>YYYY-MM-DD</b>.
+    </p>
+
+    <div class="row">
+      <input id="file" type="file" accept=".xlsx" />
+      <button id="calcBtn" disabled>Посчитать и скачать</button>
+    </div>
+
+    <div id="log" class="log">Выбери файл .xlsx</div>
+    <p class="muted">
+      Листы должны называться: <b>«Отчёт»</b> и <b>«Sales quality »</b> (обрати внимание: во втором названии может быть пробел в конце).
+    </p>
+  </div>
+
+  <!-- SheetJS -->
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.19.3/dist/xlsx.full.min.js"></script>
+
+  <script>
+    const fileInput = document.getElementById('file');
+    const calcBtn = document.getElementById('calcBtn');
+    const logEl = document.getElementById('log');
+
+    let fileBlob = null;
+
+    function log(msg, kind="") {
+      logEl.innerHTML = (kind ? `<span class="${kind}">${msg}</span>` : msg);
+    }
+
+    function parseDDMMYYYY(s) {
+      // "21.07.2025"
+      if (s instanceof Date) return new Date(s.getFullYear(), s.getMonth(), s.getDate());
+      if (typeof s !== "string") s = String(s ?? "").trim();
+      const m = s.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/);
+      if (!m) return null;
+      const dd = Number(m[1]), mm = Number(m[2]), yyyy = Number(m[3]);
+      const d = new Date(yyyy, mm - 1, dd);
+      if (d.getFullYear() !== yyyy || d.getMonth() !== (mm - 1) || d.getDate() !== dd) return null;
+      return d;
+    }
+
+    function parseYYYYMMDD(s) {
+      // "2025-05-01"
+      if (s instanceof Date) return new Date(s.getFullYear(), s.getMonth(), s.getDate());
+      if (typeof s !== "string") s = String(s ?? "").trim();
+      const m = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (!m) return null;
+      const yyyy = Number(m[1]), mm = Number(m[2]), dd = Number(m[3]);
+      const d = new Date(yyyy, mm - 1, dd);
+      if (d.getFullYear() !== yyyy || d.getMonth() !== (mm - 1) || d.getDate() !== dd) return null;
+      return d;
+    }
+
+    function dateKey(d) {
+      // key as YYYY-MM-DD
+      const yyyy = d.getFullYear();
+      const mm = String(d.getMonth() + 1).padStart(2, "0");
+      const dd = String(d.getDate()).padStart(2, "0");
+      return `${yyyy}-${mm}-${dd}`;
+    }
+
+    function addDays(d, n) {
+      const x = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+      x.setDate(x.getDate() + n);
+      return x;
+    }
+
+    function diffDaysInclusive(start, end) {
+      // inclusive
+      const ms = 24 * 60 * 60 * 1000;
+      const a = new Date(start.getFullYear(), start.getMonth(), start.getDate());
+      const b = new Date(end.getFullYear(), end.getMonth(), end.getDate());
+      return Math.round((b - a) / ms) + 1;
+    }
+
+    fileInput.addEventListener('change', () => {
+      fileBlob = fileInput.files?.[0] || null;
+      calcBtn.disabled = !fileBlob;
+      log(fileBlob ? `Файл выбран: ${fileBlob.name}` : "Выбери файл .xlsx");
+    });
+
+    calcBtn.addEventListener('click', async () => {
+      if (!fileBlob) return;
+
+      try {
+        log("Читаю файл…");
+
+        const arrayBuffer = await fileBlob.arrayBuffer();
+        const wb = XLSX.read(arrayBuffer, { type: "array" });
+
+        // Найдём листы (учитываем пробелы)
+        const reportName = wb.SheetNames.find(n => n.trim() === "Отчёт");
+        const salesName  = wb.SheetNames.find(n => n.trim() === "Sales quality");
+
+        if (!reportName || !salesName) {
+          throw new Error(`Не нашёл нужные листы.\nЕсть: ${wb.SheetNames.join(", ")}`);
+        }
+
+        const wsReport = wb.Sheets[reportName];
+        const wsSales  = wb.Sheets[salesName];
+
+        // Превращаем в 2D массивы
+        const report = XLSX.utils.sheet_to_json(wsReport, { header: 1, raw: true });
+        const sales  = XLSX.utils.sheet_to_json(wsSales,  { header: 1, raw: true });
+
+        if (report.length < 2) throw new Error("Лист «Отчёт» пустой.");
+        if (sales.length < 2) throw new Error("Лист «Sales quality» пустой.");
+
+        // Заголовки Отчёт
+        const rHeader = report[0].map(x => String(x ?? "").trim());
+        const idxStart = rHeader.indexOf("Дата начало");
+        const idxEnd   = rHeader.indexOf("Дата конец");
+        const idxSap   = rHeader.indexOf("Сап-код");
+
+        if (idxStart === -1 || idxEnd === -1 || idxSap === -1) {
+          throw new Error("В «Отчёт» не найдены заголовки: Дата начало / Дата конец / Сап-код.");
+        }
+
+        // Baseline pcs / Uplift pcs — если нет, добавим столбцы
+        let idxBase = rHeader.indexOf("Baseline pcs");
+        let idxUpl  = rHeader.indexOf("Uplift pcs");
+        if (idxBase === -1) { rHeader.push("Baseline pcs"); idxBase = rHeader.length - 1; }
+        if (idxUpl  === -1) { rHeader.push("Uplift pcs");   idxUpl  = rHeader.length - 1; }
+
+        // Заголовки Sales quality (строка 0)
+        const sHeader = sales[0];
+        // A = сап-код, B.. = даты
+        const dateKeys = [];
+        const dateIndex = new Map(); // YYYY-MM-DD -> i (0..)
+        for (let c = 1; c < sHeader.length; c++) {
+          const d = parseYYYYMMDD(sHeader[c]);
+          if (!d) continue;
+          const k = dateKey(d);
+          if (!dateIndex.has(k)) {
+            dateIndex.set(k, dateKeys.length);
+            dateKeys.push(k);
+          }
+        }
+        if (dateKeys.length === 0) throw new Error("В заголовках «Sales quality» не нашёл дат YYYY-MM-DD.");
+
+        // Построим Map: sap -> prefix sums (по всем датам)
+        log("Строю индексы Sales quality… (может занять время на больших файлах)");
+        const sapMap = new Map();
+
+        for (let r = 1; r < sales.length; r++) {
+          const row = sales[r];
+          const sap = String(row?.[0] ?? "").trim();
+          if (!sap) continue;
+
+          // values aligned to dateKeys
+          const vals = new Array(dateKeys.length).fill(0);
+          for (let c = 1; c < row.length; c++) {
+            const d = parseYYYYMMDD(sHeader[c]);
+            if (!d) continue;
+            const k = dateKey(d);
+            const j = dateIndex.get(k);
+            if (j === undefined) continue;
+            const v = row[c];
+            const num = (v === null || v === undefined || v === "") ? 0 : Number(v);
+            vals[j] += Number.isFinite(num) ? num : 0;
+          }
+
+          // prefix
+          const pref = new Array(vals.length);
+          let s = 0;
+          for (let i = 0; i < vals.length; i++) { s += vals[i]; pref[i] = s; }
+          sapMap.set(sap, pref);
+        }
+
+        // helper sum via prefix, only counting dates that exist
+        function sumRange(pref, startD, endD) {
+          // startD/endD are Date
+          const startK = dateKey(startD);
+          const endK   = dateKey(endD);
+
+          // найдём ближайшие индексы по существующим датам (через линейный поиск границ по dateKeys)
+          // dateKeys отсортированы как в файле (обычно по времени). Если строго по времени — отлично.
+          // сделаем безопасно: используем sorted копию.
+        }
+
+        // Сортируем даты по времени + создаём массив Date для бинарного поиска
+        const dateObjs = dateKeys.map(k => parseYYYYMMDD(k));
+        const sorted = dateObjs
+          .map((d, i) => ({ d, i, k: dateKeys[i] }))
+          .sort((a,b) => a.d - b.d);
+
+        const sortedDates = sorted.map(x => x.d);
+        const sortedToOriginalIndex = sorted.map(x => x.i); // original index in prefix arrays
+
+        function lowerBound(arr, target) {
+          let lo = 0, hi = arr.length;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (arr[mid] < target) lo = mid + 1;
+            else hi = mid;
+          }
+          return lo;
+        }
+        function upperBound(arr, target) {
+          let lo = 0, hi = arr.length;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (arr[mid] <= target) lo = mid + 1;
+            else hi = mid;
+          }
+          return lo;
+        }
+
+        function sumRangeSorted(pref, startD, endD) {
+          const L = lowerBound(sortedDates, startD);
+          const R = upperBound(sortedDates, endD) - 1;
+          if (L > R) return 0;
+
+          // но prefix у нас в ORIGINAL порядке; поэтому суммировать по “разбросанным” индексам нельзя одной формулой.
+          // Для корректности на любых файлах — суммируем по индексам в диапазоне L..R через values из prefix диффов.
+          // Считаем value(i) = pref[i] - pref[i-1]
+          let total = 0;
+          for (let t = L; t <= R; t++) {
+            const idx = sortedToOriginalIndex[t];
+            const val = pref[idx] - (idx > 0 ? pref[idx - 1] : 0);
+            total += val;
+          }
+          return total;
+        }
+
+        // считаем по Отчёт и записываем
+        log("Считаю Baseline/Uplift…");
+        const out = [];
+        out.push(rHeader);
+
+        let done = 0;
+        for (let r = 1; r < report.length; r++) {
+          const row = report[r] ? [...report[r]] : [];
+          // расширяем строку до нужной длины
+          while (row.length < rHeader.length) row.push("");
+
+          const sap = String(row[idxSap] ?? "").trim();
+          const ds = parseDDMMYYYY(row[idxStart]);
+          const de = parseDDMMYYYY(row[idxEnd]);
+
+          if (!sap || !ds || !de) {
+            // оставим как есть
+            out.push(row);
+            continue;
+          }
+
+          const dur = diffDaysInclusive(ds, de);
+
+          const pref = sapMap.get(sap);
+          const uplift = pref ? sumRangeSorted(pref, ds, de) : 0;
+
+          const bsStart = addDays(ds, -dur);
+          const bsEnd   = addDays(ds, -1);
+          const baseline = pref ? sumRangeSorted(pref, bsStart, bsEnd) : 0;
+
+          row[idxBase] = baseline;
+          row[idxUpl]  = uplift;
+
+          out.push(row);
+          done++;
+        }
+
+        // Записываем обратно в лист Отчёт
+        const newWs = XLSX.utils.aoa_to_sheet(out);
+        wb.Sheets[reportName] = newWs;
+
+        // Скачивание
+        const outName = fileBlob.name.replace(/\.xlsx$/i, "") + "_готовый.xlsx";
+        XLSX.writeFile(wb, outName);
+
+        log(`Готово ✅ Посчитано строк: ${done}\nФайл скачан: ${outName}`, "ok");
+      } catch (e) {
+        console.error(e);
+        log(`Ошибка ❌\n${e.message || e}`, "err");
+      }
+    });
+  </script>
+</body>
+</html>
+
 
